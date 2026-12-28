@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <gsKit.h>
 #include <dmaKit.h>
+#include <gsToolkit.h>
 #include <libpad.h>
 #include "cue_bin.h"
 
@@ -17,8 +18,9 @@ static char padBuf[256] __attribute__((aligned(64)));
 static Ps1DiscImage games[MAX_GAMES];
 static int game_count = 0;
 static int selected = 0;
+static char active_source[64] = "NENHUMA";
 
-void init_video(GSGLOBAL **gsGlobal) {
+void init_video(GSGLOBAL **gsGlobal, GSFONTM **gsFontM) {
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC, D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
     dmaKit_chan_init(DMA_CHANNEL_GIF);
 
@@ -26,29 +28,34 @@ void init_video(GSGLOBAL **gsGlobal) {
     (*gsGlobal)->PrimAlphaEnable = GS_SETTING_ON;
     gsKit_init_screen(*gsGlobal);
     gsKit_mode_switch(*gsGlobal, GS_ONESHOT);
+
+    *gsFontM = gsKit_init_fontm();
+    gsKit_fontm_upload(*gsGlobal, *gsFontM);
 }
 
-void play_boot_splash(GSGLOBAL *gsGlobal) {
+void play_boot_splash(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
     u64 Black = GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00);
-    // Animação simples de fade-in da abertura (60 frames)
     for (int frame = 0; frame <= 90; frame++) {
         u8 alpha = (frame < 60) ? (u8)((frame * 0x80) / 60) : 0x80;
         u64 Orange = GS_SETREG_RGBAQ(0xFF, 0x6A, 0x00, alpha, 0x00);
         u64 Blue   = GS_SETREG_RGBAQ(0x00, 0x55, 0xFF, alpha, 0x00);
+        u64 White  = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, alpha, 0x00);
 
         gsKit_clear(gsGlobal, Black);
-        // Losango estilo PS1 clássico
+
         gsKit_prim_quad(gsGlobal,
-            320.0f, 140.0f,
-            380.0f, 220.0f,
-            260.0f, 220.0f,
-            320.0f, 300.0f,
+            320.0f, 120.0f,
+            380.0f, 200.0f,
+            260.0f, 200.0f,
+            320.0f, 280.0f,
             2, Orange);
         gsKit_prim_triangle(gsGlobal,
-            320.0f, 140.0f,
-            380.0f, 220.0f,
-            320.0f, 220.0f,
+            320.0f, 120.0f,
+            380.0f, 200.0f,
+            320.0f, 200.0f,
             3, Blue);
+
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 195.0f, 305.0f, 4, 0.8f, White, "PS1 RETRO - DASHJEEP");
 
         gsKit_queue_exec(gsGlobal);
         gsKit_sync_flip(gsGlobal);
@@ -72,26 +79,30 @@ void scan_directory(const char *base_path) {
         }
     }
     closedir(d);
+
+    if (game_count > 0) {
+        strncpy(active_source, base_path, sizeof(active_source) - 1);
+    }
 }
 
 int main(int argc, char *argv[]) {
     SifInitRpc(0);
 
     GSGLOBAL *gsGlobal = NULL;
-    init_video(&gsGlobal);
+    GSFONTM *gsFontM = NULL;
+    init_video(&gsGlobal, &gsFontM);
 
-    // 1. Toca a abertura estilo PS1
-    play_boot_splash(gsGlobal);
+    // 1. Abertura estilo PS1
+    play_boot_splash(gsGlobal, gsFontM);
 
-    // 2. Inicializa controle na Porta 0
+    // 2. Controle na Porta 0
     padInit(0);
     padPortOpen(0, 0, padBuf);
 
-    // 3. Procura .cue no USB/MX4SIO (mass0:/PS1/) ou na pasta atual (host:)
+    // 3. Tenta encontrar jogos .cue/.bin em caminhos padrão
     scan_directory("mass0:/PS1/");
-    if (game_count == 0) {
-        scan_directory("host:");
-    }
+    if (game_count == 0) scan_directory("mass:/PS1/");
+    if (game_count == 0) scan_directory("host:");
 
     struct padButtonStatus buttons;
     u32 old_pad = 0;
@@ -99,6 +110,10 @@ int main(int argc, char *argv[]) {
     u64 BgColor   = GS_SETREG_RGBAQ(0x0D, 0x11, 0x17, 0x80, 0x00);
     u64 CardColor = GS_SETREG_RGBAQ(0x16, 0x1B, 0x22, 0x80, 0x00);
     u64 SelColor  = GS_SETREG_RGBAQ(0x1F, 0x6F, 0xEB, 0x80, 0x00);
+    u64 White     = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
+    u64 Gray      = GS_SETREG_RGBAQ(0x9E, 0xA7, 0xB3, 0x80, 0x00);
+
+    char line_buf[128];
 
     while (1) {
         if (padGetState(0, 0) == PAD_STATE_STABLE) {
@@ -117,15 +132,27 @@ int main(int argc, char *argv[]) {
         gsKit_clear(gsGlobal, BgColor);
 
         // Barra superior
-        gsKit_prim_sprite(gsGlobal, 20, 20, 620, 60, 1, SelColor);
+        gsKit_prim_sprite(gsGlobal, 20, 18, 620, 62, 1, SelColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 34.0f, 28.0f, 2, 0.72f, White, "PS1 RETRO - DASHJEEP");
 
-        // Lista visual dos jogos encontrados (.cue / .bin)
-        int display_count = (game_count > 0) ? game_count : 1;
-        for (int i = 0; i < display_count && i < 8; i++) {
-            float y1 = 80.0f + (i * 42.0f);
-            float y2 = y1 + 34.0f;
-            u64 color = (game_count > 0 && i == selected) ? SelColor : CardColor;
-            gsKit_prim_sprite(gsGlobal, 30, y1, 610, y2, 1, color);
+        snprintf(line_buf, sizeof(line_buf), "Fonte: %s  |  Jogos: %d", active_source, game_count);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 34.0f, 440.0f, 2, 0.45f, Gray, line_buf);
+
+        if (game_count == 0) {
+            gsKit_prim_sprite(gsGlobal, 30, 90, 610, 160, 1, CardColor);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 48.0f, 108.0f, 2, 0.55f, White, "Nenhum arquivo .cue encontrado.");
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 48.0f, 132.0f, 2, 0.45f, Gray, "Coloque os arquivos .bin + .cue em PS1/ (mass0:/PS1/ ou host:)");
+        } else {
+            for (int i = 0; i < game_count && i < 8; i++) {
+                float y1 = 80.0f + (i * 42.0f);
+                float y2 = y1 + 36.0f;
+                u64 color = (i == selected) ? SelColor : CardColor;
+                gsKit_prim_sprite(gsGlobal, 30, y1, 610, y2, 1, color);
+
+                snprintf(line_buf, sizeof(line_buf), "%s  [%s - %u MB]",
+                         games[i].display_name, games[i].game_id, games[i].bin_size_mb);
+                gsKit_fontm_print_scaled(gsGlobal, gsFontM, 42.0f, y1 + 10.0f, 2, 0.50f, White, line_buf);
+            }
         }
 
         gsKit_queue_exec(gsGlobal);
