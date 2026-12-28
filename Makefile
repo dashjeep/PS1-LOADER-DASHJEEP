@@ -5,7 +5,7 @@ GSKIT ?= $(PS2DEV)/gsKit
 
 EE_INCS += -Iinclude -I$(GSKIT)/include -I$(PS2SDK)/ports/include
 EE_LDFLAGS += -L$(GSKIT)/lib -L$(PS2SDK)/ports/lib
-EE_LIBS += -lgskit -ldmakit -lpad -lpatches -lc
+EE_LIBS += -lgskit_toolkit -lgskit -ldmakit -lpad -lpatches -lm -lc
 
 all: $(EE_BIN)
 
