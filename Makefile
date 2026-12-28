@@ -9,7 +9,7 @@ IRX_OBJS = \
 	$(IRX_GEN_DIR)/bdmfs_fatfs_irx.o \
 	$(IRX_GEN_DIR)/mx4sio_bd_irx.o
 
-EE_OBJS = src/main.o src/cue_bin.o src/ps1_bios.o src/ps1_core.o $(IRX_OBJS)
+EE_OBJS = src/main.o src/cue_bin.o src/ps1_bios.o src/ps1_gpu.o src/ps1_core.o $(IRX_OBJS)
 
 GSKIT ?= $(PS2DEV)/gsKit
 BIN2C ?= $(shell which bin2c 2>/dev/null \vert{}\vert{} echo$(PS2SDK)/bin/bin2c)
