@@ -103,32 +103,80 @@ static void detect_bios_metadata(const uint8_t *rom, Ps1BiosInfo *info) {
     snprintf(info->version, sizeof(info->version), "DESCONHECIDA");
     snprintf(info->region, sizeof(info->region), "DESC.");
 
-    const uint8_t *ver = find_ascii_bytes(rom, PS1_BIOS_SIZE, "System ROM Version");
-    if (ver) {
-        size_t max_avail = PS1_BIOS_SIZE - (size_t)(ver - rom);
-        if (max_avail >= sizeof(info->version)) {
-            max_avail = sizeof(info->version) - 1;
-        }
+    // Busca todas as ocorrencias de "System ROM Version" e prefere a que traz regiao (A/E/J)
+    const char *needle = "System ROM Version";
+    size_t nlen = strlen(needle);
+    size_t offset = 0;
+    char best_ver[64] = "";
+    char best_reg[16] = "DESC.";
 
+    while (offset + nlen <= PS1_BIOS_SIZE) {
+        const uint8_t *ver = find_ascii_bytes(rom + offset, PS1_BIOS_SIZE - offset, needle);
+        if (!ver) break;
+
+        size_t pos = (size_t)(ver - rom);
+        size_t max_avail = PS1_BIOS_SIZE - pos;
+        if (max_avail >= sizeof(best_ver)) max_avail = sizeof(best_ver) - 1;
+
+        char cand[64];
         size_t k = 0;
         while (k < max_avail && ver[k] >= 0x20 && ver[k] <= 0x7E) {
-            info->version[k] = (char)ver[k];
+            cand[k] = (char)ver[k];
             k++;
         }
-        info->version[k] = '\0';
+        cand[k] = '\0';
 
-        while (k > 0 && isspace((unsigned char)info->version[k - 1])) {
-            info->version[--k] = '\0';
+        while (k > 0 && isspace((unsigned char)cand[k - 1])) {
+            cand[--k] = '\0';
         }
 
-        if (k >= 2 && info->version[k - 2] == ' ') {
-            char reg = (char)toupper((unsigned char)info->version[k - 1]);
-            if (reg == 'A') snprintf(info->region, sizeof(info->region), "NTSC-U");
-            else if (reg == 'E') snprintf(info->region, sizeof(info->region), "PAL");
-            else if (reg == 'J') snprintf(info->region, sizeof(info->region), "NTSC-J");
+        char cand_reg[16] = "DESC.";
+        if (k >= 2 && cand[k - 2] == ' ') {
+            char reg = (char)toupper((unsigned char)cand[k - 1]);
+            if (reg == 'A') snprintf(cand_reg, sizeof(cand_reg), "NTSC-U");
+            else if (reg == 'E') snprintf(cand_reg, sizeof(cand_reg), "PAL");
+            else if (reg == 'J') snprintf(cand_reg, sizeof(cand_reg), "NTSC-J");
         }
+
+        if (best_ver[0] == '\0' ||
+            (strcmp(best_reg, "DESC.") == 0 && strcmp(cand_reg, "DESC.") != 0) ||
+            (strcmp(cand_reg, "DESC.") != 0 && strlen(cand) > strlen(best_ver))) {
+            snprintf(best_ver, sizeof(best_ver), "%s", cand);
+            snprintf(best_reg, sizeof(best_reg), "%s", cand_reg);
+        }
+
+        offset = pos + nlen;
+    }
+
+    if (best_ver[0] != '\0') {
+        snprintf(info->version, sizeof(info->version), "%s", best_ver);
+        snprintf(info->region, sizeof(info->region), "%s", best_reg);
+    }
+
+    // Identificacao por CRC32 conhecido para complementar versao/regiao
+    if (info->crc32 == 0x37157331U) {
+        snprintf(info->version, sizeof(info->version), "SCPH-1001 (v2.2 12/04/95 A)");
+        snprintf(info->region, sizeof(info->region), "NTSC-U");
+        return;
+    } else if (info->crc32 == 0x8D8CB7E4U) {
+        snprintf(info->version, sizeof(info->version), "SCPH-5501 (v3.0 11/18/96 A)");
+        snprintf(info->region, sizeof(info->region), "NTSC-U");
+        return;
+    } else if (info->crc32 == 0x1E68C231U) {
+        snprintf(info->version, sizeof(info->version), "SCPH-7001/9001 (v4.1 A)");
+        snprintf(info->region, sizeof(info->region), "NTSC-U");
+        return;
+    } else if (info->crc32 == 0xD786F0B9U) {
+        snprintf(info->version, sizeof(info->version), "SCPH-1002 (v2.0 E)");
+        snprintf(info->region, sizeof(info->region), "PAL");
+        return;
+    } else if (info->crc32 == 0x3B601FC8U) {
+        snprintf(info->version, sizeof(info->version), "SCPH-1000 (v1.0 J)");
+        snprintf(info->region, sizeof(info->region), "NTSC-J");
         return;
     }
+
+    if (best_ver[0] != '\0') return;
 
     if (find_ascii_bytes(rom, PS1_BIOS_SIZE, "OpenBIOS") != NULL) {
         snprintf(info->version, sizeof(info->version), "OpenBIOS");
@@ -281,14 +329,12 @@ int ps1_bios_auto_load(Ps1BiosInfo *info) {
     Ps1BiosInfo invalid_fallback;
     ps1_bios_init(&invalid_fallback);
 
-    // Passo 1: procura bios.bin, ps1_bios.bin, SCPH*.BIN etc.
     for (int i = 0; i < num_dirs; i++) {
         if (scan_dir_for_bios(search_dirs[i], 0, info, &invalid_fallback)) {
             return 0;
         }
     }
 
-    // Passo 2: fallback para qualquer .bin de exatamente 512 KB
     for (int i = 0; i < num_dirs; i++) {
         if (scan_dir_for_bios(search_dirs[i], 1, info, &invalid_fallback)) {
             return 0;
