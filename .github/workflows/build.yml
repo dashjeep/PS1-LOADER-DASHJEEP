@@ -16,6 +16,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install build dependencies
+        run: apk add --no-cache make git bash
+
       - name: Compile ELF
         run: make clean && make
 
