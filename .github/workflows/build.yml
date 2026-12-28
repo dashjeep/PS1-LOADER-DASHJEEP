@@ -19,6 +19,9 @@ jobs:
       - name: Install build dependencies
         run: apk add --no-cache make git bash
 
+      - name: List available IRX modules
+        run: ls -la "$PS2SDK/iop/irx/"
+
       - name: Compile ELF
         run: make clean && make
 
