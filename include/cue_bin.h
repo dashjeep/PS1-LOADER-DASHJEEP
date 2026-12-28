@@ -11,8 +11,10 @@
 typedef struct {
     char cue_path[512];
     char bin_path[512];
+    char display_name[64];
     char game_id[32];
     uint32_t total_sectors;
+    uint32_t bin_size_mb;
 } Ps1DiscImage;
 
 int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc);
