@@ -95,9 +95,19 @@ int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc) {
     char line[512];
     uint64_t total_bytes = 0;
     int first_data_sector_set = 0;
+    int first_line = 1;
 
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
+        if (first_line) {
+            if ((unsigned char)p[0] == 0xEF &&
+                (unsigned char)p[1] == 0xBB &&
+                (unsigned char)p[2] == 0xBF) {
+                p += 3;
+            }
+            first_line = 0;
+        }
+
         while (*p && isspace((unsigned char)*p)) p++;
 
         if (strncasecmp(p, "FILE", 4) == 0 && (p[4] == ' ' || p[4] == '\t')) {
@@ -123,6 +133,9 @@ int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc) {
                         }
                         fclose(bf);
                     }
+                } else {
+                    fclose(f);
+                    return -5;
                 }
             }
         } else if (strncasecmp(p, "TRACK", 5) == 0 && (p[5] == ' ' || p[5] == '\t')) {
