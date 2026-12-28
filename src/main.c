@@ -1,6 +1,8 @@
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
+#include <iopcontrol.h>
+#include <iopheap.h>
 #include <loadfile.h>
 #include <sbv_patches.h>
 #include <stdio.h>
@@ -8,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <gsKit.h>
 #include <dmaKit.h>
 #include <gsToolkit.h>
@@ -19,16 +22,18 @@
 #define VIEW_BROWSER    0
 #define VIEW_INSPECTOR  1
 
+extern unsigned char sio2man_irx[];
+extern unsigned int size_sio2man_irx;
+extern unsigned char padman_irx[];
+extern unsigned int size_padman_irx;
 extern unsigned char iomanX_irx[];
 extern unsigned int size_iomanX_irx;
 extern unsigned char bdm_irx[];
 extern unsigned int size_bdm_irx;
 extern unsigned char bdmfs_fatfs_irx[];
 extern unsigned int size_bdmfs_fatfs_irx;
-extern unsigned char usbd_irx[];
-extern unsigned int size_usbd_irx;
-extern unsigned char usbmass_bd_irx[];
-extern unsigned int size_usbmass_bd_irx;
+extern unsigned char mx4sio_bd_irx[];
+extern unsigned int size_mx4sio_bd_irx;
 
 static char padBuf[256] __attribute__((aligned(64)));
 static Ps1DiscImage games[MAX_GAMES];
@@ -36,27 +41,49 @@ static int game_count = 0;
 static int selected = 0;
 static int scroll_offset = 0;
 static int view_mode = VIEW_BROWSER;
+static int mass_mounted = 0;
+static int ignored_cues = 0;
 static char active_source[64] = "NENHUMA";
-static char usb_status[32] = "PENDENTE";
+static char mx4_status[48] = "PENDENTE";
+static char last_cue_error[96] = "";
 
-static void load_usb_irx_modules(void) {
+static void load_mx4sio_irx_modules(void) {
     int mod_res = 0;
-    int r_iom, r_bdm, r_fat, r_usb, r_mass;
+    int mx4_res = -99;
+    int r_sio2, r_pad, r_iom, r_bdm, r_fat, r_mx4;
+
+    SifInitRpc(0);
+    while (!SifIopReset("", 0)) {}
+    while (!SifIopSync()) {}
+
+    SifInitRpc(0);
+    SifLoadFileInit();
+    SifInitIopHeap();
 
     sbv_patch_enable_lmb();
     sbv_patch_disable_prefix_check();
 
-    r_iom  = SifExecModuleBuffer(iomanX_irx, size_iomanX_irx, 0, NULL, &mod_res);
-    r_bdm  = SifExecModuleBuffer(bdm_irx, size_bdm_irx, 0, NULL, &mod_res);
-    r_fat  = SifExecModuleBuffer(bdmfs_fatfs_irx, size_bdmfs_fatfs_irx, 0, NULL, &mod_res);
-    r_usb  = SifExecModuleBuffer(usbd_irx, size_usbd_irx, 0, NULL, &mod_res);
-    r_mass = SifExecModuleBuffer(usbmass_bd_irx, size_usbmass_bd_irx, 0, NULL, &mod_res);
+    r_sio2 = SifExecModuleBuffer(sio2man_irx, size_sio2man_irx, 0, NULL, &mod_res);
+    if (r_sio2 < 0) {
+        r_sio2 = SifLoadModule("rom0:SIO2MAN", 0, NULL);
+    }
 
-    if (r_bdm >= 0 && r_fat >= 0 && r_usb >= 0 && r_mass >= 0) {
-        snprintf(usb_status, sizeof(usb_status), "OK");
+    r_pad = SifExecModuleBuffer(padman_irx, size_padman_irx, 0, NULL, &mod_res);
+    if (r_pad < 0) {
+        r_pad = SifLoadModule("rom0:PADMAN", 0, NULL);
+    }
+
+    r_iom = SifExecModuleBuffer(iomanX_irx, size_iomanX_irx, 0, NULL, &mod_res);
+    r_bdm = SifExecModuleBuffer(bdm_irx, size_bdm_irx, 0, NULL, &mod_res);
+    r_fat = SifExecModuleBuffer(bdmfs_fatfs_irx, size_bdmfs_fatfs_irx, 0, NULL, &mod_res);
+    r_mx4 = SifExecModuleBuffer(mx4sio_bd_irx, size_mx4sio_bd_irx, 0, NULL, &mx4_res);
+
+    if (r_sio2 >= 0 && r_pad >= 0 && r_iom >= 0 && r_bdm >= 0 &&
+        r_fat >= 0 && r_mx4 >= 0 && mx4_res == 0) {
+        snprintf(mx4_status, sizeof(mx4_status), "OK");
     } else {
-        snprintf(usb_status, sizeof(usb_status), "MOD(%d/%d/%d/%d/%d)",
-                 r_iom, r_bdm, r_fat, r_usb, r_mass);
+        snprintf(mx4_status, sizeof(mx4_status), "S%d P%d I%d B%d F%d M%d(%d)",
+                 r_sio2, r_pad, r_iom, r_bdm, r_fat, r_mx4, mx4_res);
     }
 }
 
@@ -112,27 +139,61 @@ static void play_boot_splash(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
     }
 }
 
-static void scan_directory(const char *base_path) {
+static int join_path(const char *dir, const char *name, char *out, size_t max_len) {
+    size_t len = strlen(dir);
+    int written;
+    if (len > 0 && dir[len - 1] == '/') {
+        written = snprintf(out, max_len, "%s%s", dir, name);
+    } else {
+        written = snprintf(out, max_len, "%s/%s", dir, name);
+    }
+    return (written > 0 && (size_t)written < max_len) ? 0 : -1;
+}
+
+static int can_open_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    closedir(d);
+    return 1;
+}
+
+static void scan_directory(const char *base_path, int allow_subdirs) {
     DIR *d = opendir(base_path);
     if (!d) return;
 
+    int found_before = game_count;
     struct dirent *dir;
+
     while ((dir = readdir(d)) != NULL && game_count < MAX_GAMES) {
+        if (dir->d_name[0] == '.') continue;
+
+        char full_path[512];
+        if (join_path(base_path, dir->d_name, full_path, sizeof(full_path)) != 0) {
+            continue;
+        }
+
         size_t len = strlen(dir->d_name);
         if (len > 4 && strcasecmp(dir->d_name + len - 4, ".cue") == 0) {
-            char full_path[512];
-            int written = snprintf(full_path, sizeof(full_path), "%s%s", base_path, dir->d_name);
-            if (written > 0 && (size_t)written < sizeof(full_path)) {
-                if (ps1_parse_cue(full_path, &games[game_count]) == 0) {
-                    ps1_inspect_disc(&games[game_count]);
-                    game_count++;
-                }
+            int err = ps1_parse_cue(full_path, &games[game_count]);
+            if (err == 0) {
+                ps1_inspect_disc(&games[game_count]);
+                game_count++;
+            } else {
+                ignored_cues++;
+                snprintf(last_cue_error, sizeof(last_cue_error),
+                         "Erro(%d): %.32s", err, dir->d_name);
+            }
+        } else if (allow_subdirs) {
+            struct stat st;
+            if (stat(full_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                scan_directory(full_path, 0);
             }
         }
     }
+
     closedir(d);
 
-    if (game_count > 0) {
+    if (game_count > found_before && strcmp(active_source, "NENHUMA") == 0) {
         snprintf(active_source, sizeof(active_source), "%s", base_path);
     }
 }
@@ -141,13 +202,16 @@ static void rescan_all_sources(void) {
     game_count = 0;
     selected = 0;
     scroll_offset = 0;
+    ignored_cues = 0;
+    last_cue_error[0] = '\0';
     snprintf(active_source, sizeof(active_source), "NENHUMA");
 
-    scan_directory("mass0:/PS1/");
-    if (game_count == 0) scan_directory("mass0:/");
-    if (game_count == 0) scan_directory("mass:/PS1/");
-    if (game_count == 0) scan_directory("host:PS1/");
-    if (game_count == 0) scan_directory("host:");
+    mass_mounted = can_open_dir("mass0:/") || can_open_dir("mass1:/");
+
+    scan_directory("mass0:/PS1", 1);
+    if (game_count == 0) scan_directory("mass0:/", 0);
+    if (game_count == 0) scan_directory("mass1:/PS1", 1);
+    if (game_count == 0) scan_directory("mass1:/", 0);
 }
 
 static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const char *msg) {
@@ -157,7 +221,7 @@ static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const 
     for (int i = 0; i < frames; i++) {
         gsKit_clear(gsGlobal, BgColor);
         if (gsFontM && msg) {
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 190.0f, 210.0f, 2, 0.55f, White, msg);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 170.0f, 210.0f, 2, 0.52f, White, msg);
         }
         gsKit_queue_exec(gsGlobal);
         gsKit_sync_flip(gsGlobal);
@@ -233,26 +297,23 @@ int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
 
-    SifInitRpc(0);
-    load_usb_irx_modules();
-    SifLoadModule("rom0:SIO2MAN", 0, NULL);
-    SifLoadModule("rom0:PADMAN", 0, NULL);
+    load_mx4sio_irx_modules();
 
     GSGLOBAL *gsGlobal = NULL;
     GSFONTM *gsFontM = NULL;
     init_video(&gsGlobal, &gsFontM);
 
-    // 1. Abertura estilo PS1 (tambem da tempo para o USB enumerar)
+    // 1. Abertura estilo PS1 (da tempo inicial para o MX4SIO enumerar)
     play_boot_splash(gsGlobal, gsFontM);
 
     // 2. Controle na Porta 0
     padInit(0);
     padPortOpen(0, 0, padBuf);
 
-    // 3. Escaneia fontes (.cue + .bin)
+    // 3. Escaneia cartao SD via MX4SIO (com ate 3 retries se ainda nao montou)
     rescan_all_sources();
-    if (game_count == 0) {
-        wait_frames(gsGlobal, gsFontM, 60, "Aguardando USB / BDM...");
+    for (int retry = 0; retry < 3 && !mass_mounted; retry++) {
+        wait_frames(gsGlobal, gsFontM, 60, "Aguardando cartao MX4SIO...");
         rescan_all_sources();
     }
 
@@ -295,7 +356,7 @@ int main(int argc, char *argv[]) {
                     }
 
                     if ((new_pad & PAD_TRIANGLE) || (new_pad & PAD_SELECT)) {
-                        wait_frames(gsGlobal, gsFontM, 15, "Reescaneando...");
+                        wait_frames(gsGlobal, gsFontM, 15, "Reescaneando MX4SIO...");
                         rescan_all_sources();
                     }
                 } else if (view_mode == VIEW_INSPECTOR) {
@@ -318,11 +379,22 @@ int main(int argc, char *argv[]) {
             draw_inspector(gsGlobal, gsFontM, &games[selected]);
         } else {
             if (game_count == 0) {
-                gsKit_prim_sprite(gsGlobal, 30.0f, 90.0f, 610.0f, 174.0f, 1, CardColor);
+                gsKit_prim_sprite(gsGlobal, 30.0f, 90.0f, 610.0f, 224.0f, 1, CardColor);
                 if (gsFontM) {
-                    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 48.0f, 108.0f, 2, 0.55f, White, "Nenhum arquivo .cue encontrado.");
-                    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 48.0f, 134.0f, 2, 0.44f, Gray, "Coloque .bin + .cue em mass0:/PS1/ (USB) ou host:");
-                    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 48.0f, 152.0f, 2, 0.42f, Gray, "Pressione [TRIANGULO] ou [SELECT] para reescanear.");
+                    if (!mass_mounted) {
+                        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 108.0f, 2, 0.52f, White, "Cartao MX4SIO nao montado.");
+                        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 134.0f, 2, 0.42f, Gray, "Confirme o MX4SIO no Slot 2 e formato FAT32/exFAT.");
+                    } else {
+                        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 108.0f, 2, 0.52f, White, "MX4SIO OK - Nenhum .cue valido encontrado.");
+                        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 134.0f, 2, 0.42f, Gray, "Coloque .bin + .cue na pasta PS1/ na raiz do SD.");
+                    }
+
+                    if (ignored_cues > 0) {
+                        snprintf(line_buf, sizeof(line_buf), "CUE ignorados: %d | %s", ignored_cues, last_cue_error);
+                        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 162.0f, 2, 0.40f, White, line_buf);
+                    }
+
+                    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 192.0f, 2, 0.41f, Gray, "Pressione [TRIANGULO] ou [SELECT] para reescanear.");
                 }
             } else {
                 int end = scroll_offset + VISIBLE_GAMES;
@@ -349,10 +421,13 @@ int main(int argc, char *argv[]) {
         }
 
         // Rodape seguro para NTSC (640x448) e PAL (640x512)
-        snprintf(line_buf, sizeof(line_buf), "Fonte: %s  |  Jogos: %d  |  USB:%s  |  [X] Info  [SEL] Scan",
-                 active_source, game_count, usb_status);
         if (gsFontM) {
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 404.0f, 2, 0.40f, Gray, line_buf);
+            snprintf(line_buf, sizeof(line_buf), "Fonte: %s | Jogos: %d | SD:%s",
+                     active_source, game_count, mass_mounted ? "OK" : "NAO");
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 392.0f, 2, 0.40f, Gray, line_buf);
+
+            snprintf(line_buf, sizeof(line_buf), "MX4:%s | [X] Info  [O] Voltar  [SEL] Scan", mx4_status);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 412.0f, 2, 0.39f, Gray, line_buf);
         }
 
         gsKit_queue_exec(gsGlobal);
