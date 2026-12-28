@@ -16,11 +16,13 @@
 #include <gsToolkit.h>
 #include <libpad.h>
 #include "cue_bin.h"
+#include "ps1_bios.h"
 
 #define MAX_GAMES       64
 #define VISIBLE_GAMES   7
 #define VIEW_BROWSER    0
 #define VIEW_INSPECTOR  1
+#define VIEW_BIOS       2
 
 extern unsigned char sio2man_irx[];
 extern unsigned int size_sio2man_irx;
@@ -37,6 +39,7 @@ extern unsigned int size_mx4sio_bd_irx;
 
 static char padBuf[256] __attribute__((aligned(64)));
 static Ps1DiscImage games[MAX_GAMES];
+static Ps1BiosInfo bios_info;
 static int game_count = 0;
 static int selected = 0;
 static int scroll_offset = 0;
@@ -46,6 +49,23 @@ static int ignored_cues = 0;
 static char active_source[64] = "NENHUMA";
 static char mx4_status[48] = "PENDENTE";
 static char last_cue_error[96] = "";
+
+static void draw_rect(GSGLOBAL *gsGlobal, float x1, float y1, float x2, float y2, int z, u64 color) {
+    u8 prev_alpha = gsGlobal->PrimAlphaEnable;
+    gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
+    gsKit_prim_quad(gsGlobal,
+                    x1, y1,
+                    x2, y1,
+                    x1, y2,
+                    x2, y2,
+                    z, color);
+    gsGlobal->PrimAlphaEnable = prev_alpha;
+}
+
+static void clear_screen(GSGLOBAL *gsGlobal, u64 color) {
+    gsKit_set_test(gsGlobal, GS_ZTEST_OFF);
+    draw_rect(gsGlobal, 0.0f, 0.0f, (float)gsGlobal->Width, (float)gsGlobal->Height, 0, color);
+}
 
 static void load_mx4sio_irx_modules(void) {
     int mod_res = 0;
@@ -88,6 +108,8 @@ static void load_mx4sio_irx_modules(void) {
 }
 
 static void init_video(GSGLOBAL **gsGlobal, GSFONTM **gsFontM) {
+    u64 Black = GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00);
+
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
                 D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
     dmaKit_chan_init(DMA_CHANNEL_GIF);
@@ -98,8 +120,16 @@ static void init_video(GSGLOBAL **gsGlobal, GSFONTM **gsFontM) {
     (*gsGlobal)->ZBuffering = GS_SETTING_OFF;
 
     gsKit_init_screen(*gsGlobal);
-    gsKit_set_test(*gsGlobal, GS_ZTEST_OFF);
     gsKit_mode_switch(*gsGlobal, GS_ONESHOT);
+    gsKit_set_test(*gsGlobal, GS_ZTEST_OFF);
+    gsKit_set_primalpha(*gsGlobal, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+
+    // Limpa ambos os framebuffers antes de desenhar qualquer coisa
+    for (int i = 0; i < 2; i++) {
+        clear_screen(*gsGlobal, Black);
+        gsKit_queue_exec(*gsGlobal);
+        gsKit_sync_flip(*gsGlobal);
+    }
 
     *gsFontM = gsKit_init_fontm();
     if (*gsFontM) {
@@ -111,13 +141,20 @@ static void play_boot_splash(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
     u64 Black = GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00);
 
     for (int frame = 0; frame <= 90; frame++) {
-        u8 alpha = (frame < 60) ? (u8)((frame * 0x80) / 60) : 0x80;
-        u64 Orange = GS_SETREG_RGBAQ(0xFF, 0x6A, 0x00, alpha, 0x00);
-        u64 Blue   = GS_SETREG_RGBAQ(0x00, 0x55, 0xFF, alpha, 0x00);
-        u64 White  = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, alpha, 0x00);
+        u32 factor = (frame < 60) ? (u32)frame : 60U;
+        u8 o_r = (u8)((0xFFU * factor) / 60U);
+        u8 o_g = (u8)((0x6AU * factor) / 60U);
+        u8 b_g = (u8)((0x55U * factor) / 60U);
+        u8 b_b = (u8)((0xFFU * factor) / 60U);
+        u8 w_c = (u8)((0xFFU * factor) / 60U);
 
-        gsKit_clear(gsGlobal, Black);
+        u64 Orange = GS_SETREG_RGBAQ(o_r, o_g, 0x00, 0x80, 0x00);
+        u64 Blue   = GS_SETREG_RGBAQ(0x00, b_g, b_b, 0x80, 0x00);
+        u64 White  = GS_SETREG_RGBAQ(w_c, w_c, w_c, 0x80, 0x00);
 
+        clear_screen(gsGlobal, Black);
+
+        gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
         gsKit_prim_quad(gsGlobal,
             320.0f, 120.0f,
             380.0f, 200.0f,
@@ -129,9 +166,10 @@ static void play_boot_splash(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
             380.0f, 200.0f,
             320.0f, 200.0f,
             3, Blue);
+        gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
 
         if (gsFontM) {
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 195.0f, 305.0f, 4, 0.8f, White, "PS1 RETRO - DASHJEEP");
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 185.0f, 305.0f, 4, 0.78f, White, "PS1 RETRO - DASHJEEP");
         }
 
         gsKit_queue_exec(gsGlobal);
@@ -212,6 +250,12 @@ static void rescan_all_sources(void) {
     if (game_count == 0) scan_directory("mass0:/", 0);
     if (game_count == 0) scan_directory("mass1:/PS1", 1);
     if (game_count == 0) scan_directory("mass1:/", 0);
+
+    if (mass_mounted) {
+        ps1_bios_auto_load(&bios_info);
+    } else {
+        ps1_bios_init(&bios_info);
+    }
 }
 
 static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const char *msg) {
@@ -219,7 +263,7 @@ static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const 
     u64 White   = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
 
     for (int i = 0; i < frames; i++) {
-        gsKit_clear(gsGlobal, BgColor);
+        clear_screen(gsGlobal, BgColor);
         if (gsFontM && msg) {
             gsKit_fontm_print_scaled(gsGlobal, gsFontM, 170.0f, 210.0f, 2, 0.52f, White, msg);
         }
@@ -229,74 +273,148 @@ static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const 
 }
 
 static void draw_inspector(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1DiscImage *g) {
-    u64 CardColor  = GS_SETREG_RGBAQ(0x16, 0x1B, 0x22, 0x80, 0x00);
-    u64 HeaderBg   = GS_SETREG_RGBAQ(0x1F, 0x6F, 0xEB, 0x80, 0x00);
-    u64 OkColor    = GS_SETREG_RGBAQ(0x2E, 0xA0, 0x43, 0x80, 0x00);
-    u64 WarnColor  = GS_SETREG_RGBAQ(0xD2, 0x99, 0x22, 0x80, 0x00);
-    u64 White      = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
-    u64 Gray       = GS_SETREG_RGBAQ(0x9E, 0xA7, 0xB3, 0x80, 0x00);
+    u64 CardColor = GS_SETREG_RGBAQ(0x16, 0x1B, 0x22, 0x80, 0x00);
+    u64 HeaderBg  = GS_SETREG_RGBAQ(0x1F, 0x6F, 0xEB, 0x80, 0x00);
+    u64 OkColor   = GS_SETREG_RGBAQ(0x2E, 0xA0, 0x43, 0x80, 0x00);
+    u64 WarnColor = GS_SETREG_RGBAQ(0xD2, 0x99, 0x22, 0x80, 0x00);
+    u64 White     = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
+    u64 Gray      = GS_SETREG_RGBAQ(0x9E, 0xA7, 0xB3, 0x80, 0x00);
 
     char buf[160];
 
-    gsKit_prim_sprite(gsGlobal, 24.0f, 74.0f, 616.0f, 386.0f, 1, CardColor);
-    gsKit_prim_sprite(gsGlobal, 24.0f, 74.0f, 616.0f, 108.0f, 2, HeaderBg);
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 384.0f, 1, CardColor);
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 108.0f, 2, HeaderBg);
 
     if (!gsFontM) return;
 
     snprintf(buf, sizeof(buf), "INSPETOR: %.34s", g->display_name);
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 36.0f, 82.0f, 3, 0.56f, White, buf);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 36.0f, 82.0f, 3, 0.52f, White, buf);
 
     snprintf(buf, sizeof(buf), "ID / BOOT: %s  |  Regiao: %s", g->game_id, g->region);
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 122.0f, 3, 0.50f, White, buf);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 120.0f, 3, 0.47f, White, buf);
 
     snprintf(buf, sizeof(buf), "Tamanho: %u MB  |  Setores: %u (%u B)",
              (unsigned int)g->total_size_mb,
              (unsigned int)g->total_sectors,
              (unsigned int)g->sector_size);
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 150.0f, 3, 0.46f, Gray, buf);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 146.0f, 3, 0.44f, Gray, buf);
 
     snprintf(buf, sizeof(buf), "CUE: %u faixa(s)  |  Dados: %u  |  Audio CDDA: %u  |  .bin: %u",
              (unsigned int)g->track_count,
              (unsigned int)g->data_track_count,
              (unsigned int)g->audio_track_count,
              (unsigned int)g->bin_count);
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 176.0f, 3, 0.46f, Gray, buf);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 172.0f, 3, 0.44f, Gray, buf);
 
     snprintf(buf, sizeof(buf), "SYSTEM.CNF: %s  |  TCB:%X  EVENT:%X  STACK:%08X",
              g->cnf_found ? "OK" : "NAO ACHADO",
              (unsigned int)g->cnf_tcb,
              (unsigned int)g->cnf_event,
              (unsigned int)g->cnf_stack);
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 212.0f, 3, 0.45f, White, buf);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 200.0f, 3, 0.43f, White, buf);
 
     if (g->exe_valid) {
         snprintf(buf, sizeof(buf), "PS-X EXE: PC=%08X  GP=%08X  RAM=%08X",
                  (unsigned int)g->exe_pc,
                  (unsigned int)g->exe_gp,
                  (unsigned int)g->exe_load_addr);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 246.0f, 3, 0.46f, White, buf);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 228.0f, 3, 0.44f, White, buf);
 
         snprintf(buf, sizeof(buf), "SP=%08X (+%X)  |  Code=%u KB  |  LBA=%u",
                  (unsigned int)g->exe_sp_base,
                  (unsigned int)g->exe_sp_offset,
                  (unsigned int)(g->exe_text_size / 1024),
                  (unsigned int)g->exe_file_lba);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 272.0f, 3, 0.46f, Gray, buf);
-
-        gsKit_prim_sprite(gsGlobal, 38.0f, 314.0f, 602.0f, 350.0f, 2, OkColor);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 324.0f, 3, 0.48f, White, "STATUS: PS-X EXE VALIDO - PRONTO P/ FASE 4 (CORE PS1)");
-    } else {
-        gsKit_prim_sprite(gsGlobal, 38.0f, 314.0f, 602.0f, 350.0f, 2, WarnColor);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 324.0f, 3, 0.48f, White, "STATUS: CABECALHO PS-X EXE NAO IDENTIFICADO");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 254.0f, 3, 0.44f, Gray, buf);
     }
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 362.0f, 3, 0.42f, Gray, "[O] / [TRIANGULO] Voltar para lista");
+    if (bios_info.loaded && bios_info.valid) {
+        snprintf(buf, sizeof(buf), "BIOS: OK (%s) | CRC %08X | RAM 512 KB",
+                 bios_info.region, (unsigned int)bios_info.crc32);
+    } else if (bios_info.found) {
+        snprintf(buf, sizeof(buf), "BIOS: INVALIDA (%.26s | %u B)",
+                 bios_info.filename, (unsigned int)bios_info.file_size);
+    } else {
+        snprintf(buf, sizeof(buf), "BIOS: Nao encontrada (coloque em PS1/bios.bin)");
+    }
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 282.0f, 3, 0.42f, Gray, buf);
+
+    if (g->exe_valid) {
+        draw_rect(gsGlobal, 38.0f, 312.0f, 602.0f, 346.0f, 2, OkColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 321.0f, 3, 0.44f, White, "STATUS: PS-X EXE VALIDO - PRONTO P/ FASE 4");
+    } else {
+        draw_rect(gsGlobal, 38.0f, 312.0f, 602.0f, 346.0f, 2, WarnColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 321.0f, 3, 0.44f, White, "STATUS: CABECALHO PS-X EXE NAO ENCONTRADO");
+    }
+
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 358.0f, 3, 0.41f, Gray, "[O]/[TRIANGULO] Voltar  |  [QUAD] Ver BIOS");
+}
+
+static void draw_bios_view(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1BiosInfo *b) {
+    u64 CardColor = GS_SETREG_RGBAQ(0x16, 0x1B, 0x22, 0x80, 0x00);
+    u64 HeaderBg  = GS_SETREG_RGBAQ(0x1F, 0x6F, 0xEB, 0x80, 0x00);
+    u64 OkColor   = GS_SETREG_RGBAQ(0x2E, 0xA0, 0x43, 0x80, 0x00);
+    u64 WarnColor = GS_SETREG_RGBAQ(0xD2, 0x99, 0x22, 0x80, 0x00);
+    u64 White     = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
+    u64 Gray      = GS_SETREG_RGBAQ(0x9E, 0xA7, 0xB3, 0x80, 0x00);
+
+    char buf[160];
+
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 384.0f, 1, CardColor);
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 108.0f, 2, HeaderBg);
+
+    if (!gsFontM) return;
+
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 36.0f, 82.0f, 3, 0.52f, White, "BIOS PS1 - DIAGNOSTICO");
+
+    snprintf(buf, sizeof(buf), "Arquivo: %.42s", b->found ? b->filename : "Nao encontrado");
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 122.0f, 3, 0.46f, White, buf);
+
+    snprintf(buf, sizeof(buf), "Caminho: %.46s", b->found ? b->path : "mass0:/PS1/bios.bin");
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 148.0f, 3, 0.42f, Gray, buf);
+
+    if (b->found) {
+        snprintf(buf, sizeof(buf), "Tamanho: %u bytes (%u KB)",
+                 (unsigned int)b->file_size,
+                 (unsigned int)(b->file_size / 1024U));
+    } else {
+        snprintf(buf, sizeof(buf), "Tamanho esperado: %u bytes (512 KB)", (unsigned int)PS1_BIOS_SIZE);
+    }
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 174.0f, 3, 0.44f, Gray, buf);
+
+    snprintf(buf, sizeof(buf), "Versao: %.44s", b->version);
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 200.0f, 3, 0.44f, White, buf);
+
+    if (b->loaded && b->valid) {
+        snprintf(buf, sizeof(buf), "Regiao: %s  |  CRC32: %08X",
+                 b->region, (unsigned int)b->crc32);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 226.0f, 3, 0.45f, White, buf);
+
+        snprintf(buf, sizeof(buf), "Reset Vector (0xBFC00000): %08X",
+                 (unsigned int)b->entry_word);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 252.0f, 3, 0.44f, Gray, buf);
+
+        draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, OkColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.44f, White, "STATUS: BIOS PRONTA NA RAM (512 KB)");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.40f, Gray, "Intro oficial toca quando o core R3000A rodar (Fase 4).");
+    } else if (b->found) {
+        draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, WarnColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.43f, White, "STATUS: BIOS INVALIDA (ESPERADO 512 KB)");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.40f, Gray, "Use uma BIOS PS1 de 512 KB (ex.: SCPH1001 / bios.bin).");
+    } else {
+        draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, WarnColor);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.43f, White, "STATUS: BIOS NAO ENCONTRADA EM PS1/");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.40f, Gray, "Copie bios.bin (512 KB) para mass0:/PS1/bios.bin");
+    }
+
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 358.0f, 3, 0.41f, Gray, "[O]/[TRIANGULO] Voltar  |  [SELECT] Re-escanear");
 }
 
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
 
+    ps1_bios_init(&bios_info);
     load_mx4sio_irx_modules();
 
     GSGLOBAL *gsGlobal = NULL;
@@ -355,31 +473,46 @@ int main(int argc, char *argv[]) {
                         }
                     }
 
+                    if (new_pad & PAD_SQUARE) {
+                        view_mode = VIEW_BIOS;
+                    }
+
                     if ((new_pad & PAD_TRIANGLE) || (new_pad & PAD_SELECT)) {
                         wait_frames(gsGlobal, gsFontM, 15, "Reescaneando MX4SIO...");
                         rescan_all_sources();
                     }
                 } else if (view_mode == VIEW_INSPECTOR) {
-                    if ((new_pad & PAD_CIRCLE) || (new_pad & PAD_TRIANGLE)) {
+                    if (new_pad & PAD_SQUARE) {
+                        view_mode = VIEW_BIOS;
+                    } else if ((new_pad & PAD_CIRCLE) || (new_pad & PAD_TRIANGLE)) {
+                        view_mode = VIEW_BROWSER;
+                    }
+                } else if (view_mode == VIEW_BIOS) {
+                    if (new_pad & PAD_SELECT) {
+                        wait_frames(gsGlobal, gsFontM, 15, "Reescaneando BIOS...");
+                        rescan_all_sources();
+                    } else if ((new_pad & PAD_CIRCLE) || (new_pad & PAD_TRIANGLE)) {
                         view_mode = VIEW_BROWSER;
                     }
                 }
             }
         }
 
-        gsKit_clear(gsGlobal, BgColor);
+        clear_screen(gsGlobal, BgColor);
 
         // Barra superior
-        gsKit_prim_sprite(gsGlobal, 20.0f, 18.0f, 620.0f, 62.0f, 1, SelColor);
+        draw_rect(gsGlobal, 20.0f, 18.0f, 620.0f, 62.0f, 1, SelColor);
         if (gsFontM) {
             gsKit_fontm_print_scaled(gsGlobal, gsFontM, 34.0f, 28.0f, 2, 0.72f, White, "PS1 RETRO - DASHJEEP");
         }
 
         if (view_mode == VIEW_INSPECTOR && game_count > 0) {
             draw_inspector(gsGlobal, gsFontM, &games[selected]);
+        } else if (view_mode == VIEW_BIOS) {
+            draw_bios_view(gsGlobal, gsFontM, &bios_info);
         } else {
             if (game_count == 0) {
-                gsKit_prim_sprite(gsGlobal, 30.0f, 90.0f, 610.0f, 224.0f, 1, CardColor);
+                draw_rect(gsGlobal, 30.0f, 90.0f, 610.0f, 224.0f, 1, CardColor);
                 if (gsFontM) {
                     if (!mass_mounted) {
                         gsKit_fontm_print_scaled(gsGlobal, gsFontM, 46.0f, 108.0f, 2, 0.52f, White, "Cartao MX4SIO nao montado.");
@@ -406,7 +539,7 @@ int main(int argc, char *argv[]) {
                     float y2 = y1 + 38.0f;
                     u64 color = (i == selected) ? SelColor : CardColor;
 
-                    gsKit_prim_sprite(gsGlobal, 30.0f, y1, 610.0f, y2, 1, color);
+                    draw_rect(gsGlobal, 30.0f, y1, 610.0f, y2, 1, color);
 
                     snprintf(line_buf, sizeof(line_buf), "%.28s  [%s | %uMB%s]",
                              games[i].display_name,
@@ -422,11 +555,14 @@ int main(int argc, char *argv[]) {
 
         // Rodape seguro para NTSC (640x448) e PAL (640x512)
         if (gsFontM) {
-            snprintf(line_buf, sizeof(line_buf), "Fonte: %s | Jogos: %d | SD:%s",
-                     active_source, game_count, mass_mounted ? "OK" : "NAO");
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 392.0f, 2, 0.40f, Gray, line_buf);
+            const char *bios_short = (bios_info.loaded && bios_info.valid) ? "OK"
+                                   : (bios_info.found ? "ERR" : "NAO");
 
-            snprintf(line_buf, sizeof(line_buf), "MX4:%s | [X] Info  [O] Voltar  [SEL] Scan", mx4_status);
+            snprintf(line_buf, sizeof(line_buf), "Fonte: %s | Jogos: %d | SD:%s | BIOS:%s",
+                     active_source, game_count, mass_mounted ? "OK" : "NAO", bios_short);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 392.0f, 2, 0.39f, Gray, line_buf);
+
+            snprintf(line_buf, sizeof(line_buf), "MX4:%s | [X] Info  [QUAD] BIOS  [SEL] Scan", mx4_status);
             gsKit_fontm_print_scaled(gsGlobal, gsFontM, 28.0f, 412.0f, 2, 0.39f, Gray, line_buf);
         }
 
