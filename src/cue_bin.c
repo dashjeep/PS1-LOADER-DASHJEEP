@@ -2,9 +2,22 @@
 #include <string.h>
 #include <stdlib.h>
 
+static void extract_display_name(const char *cue_filepath, char *out, size_t max_len) {
+    const char *base = strrchr(cue_filepath, '/');
+    if (!base) base = strrchr(cue_filepath, ':');
+    base = base ? base + 1 : cue_filepath;
+
+    strncpy(out, base, max_len - 1);
+    out[max_len - 1] = '\0';
+
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = '\0';
+}
+
 int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc) {
     memset(disc, 0, sizeof(Ps1DiscImage));
     strncpy(disc->cue_path, cue_filepath, sizeof(disc->cue_path) - 1);
+    extract_display_name(cue_filepath, disc->display_name, sizeof(disc->display_name));
 
     FILE *f = fopen(cue_filepath, "r");
     if (!f) return -1;
@@ -30,7 +43,6 @@ int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc) {
 
     if (bin_name[0] == '\0') return -2;
 
-    // Monta o caminho completo do .bin baseado na pasta do .cue
     strncpy(disc->bin_path, cue_filepath, sizeof(disc->bin_path) - 1);
     char *last_slash = strrchr(disc->bin_path, '/');
     if (!last_slash) last_slash = strrchr(disc->bin_path, ':');
@@ -48,6 +60,7 @@ int ps1_parse_cue(const char *cue_filepath, Ps1DiscImage *disc) {
     fseek(bin_f, 0, SEEK_END);
     long size = ftell(bin_f);
     disc->total_sectors = (uint32_t)(size / PS1_RAW_SECTOR_SIZE);
+    disc->bin_size_mb = (uint32_t)(size / (1024 * 1024));
     fclose(bin_f);
 
     return 0;
@@ -68,7 +81,6 @@ int ps1_extract_game_id(Ps1DiscImage *disc) {
     uint8_t sector[PS1_DATA_SIZE];
     strcpy(disc->game_id, "DESCONHECIDO");
 
-    // Varre os primeiros setores (Root Dir / SYSTEM.CNF geralmente entre LBA 16 e 35)
     for (uint32_t lba = 16; lba < 40 && lba < disc->total_sectors; lba++) {
         if (ps1_read_data_sector(bin_f, lba, sector) == 0) {
             for (int i = 0; i < PS1_DATA_SIZE - 16; i++) {
