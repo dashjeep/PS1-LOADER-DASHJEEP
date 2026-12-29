@@ -15,4 +15,9 @@ void ps1_pad_write8(uint32_t addr, uint8_t val);
 void ps1_pad_write16(uint32_t addr, uint16_t val);
 void ps1_pad_write32(uint32_t addr, uint32_t val);
 
+uint32_t ps1_pad_get_tx_count(void);
+uint32_t ps1_pad_get_poll_count(void);
+uint16_t ps1_pad_get_buttons_raw(void);
+uint16_t ps1_pad_get_ctrl(void);
+
 #endif
