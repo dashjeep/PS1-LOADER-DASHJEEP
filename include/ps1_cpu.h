@@ -16,6 +16,10 @@ typedef struct {
     uint32_t load_delay_val;
     int branch_pending;
 
+    int fastboot_armed;
+    uint32_t fastboot_lba;
+    int fastboot_status; /* 0=inativo, 1=aguardando 0x80030000, 2=OK, <0=erro */
+
     uint64_t insn_count;
     uint32_t exception_count;
     uint32_t unknown_count;
@@ -23,6 +27,7 @@ typedef struct {
 } Ps1Cpu;
 
 void ps1_cpu_init(Ps1Cpu *cpu);
+void ps1_cpu_arm_fastboot(Ps1Cpu *cpu, uint32_t exe_lba);
 void ps1_cpu_step(Ps1Cpu *cpu);
 void ps1_cpu_step_batch(Ps1Cpu *cpu, uint32_t count);
 
