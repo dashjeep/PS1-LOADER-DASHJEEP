@@ -14,6 +14,8 @@ EE_OBJS = \
 	src/cue_bin.o \
 	src/ps1_bios.o \
 	src/ps1_gpu.o \
+	src/ps1_cdrom.o \
+	src/ps1_pad.o \
 	src/ps1_bus.o \
 	src/ps1_cpu.o \
 	$(IRX_OBJS)
