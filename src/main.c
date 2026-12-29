@@ -18,6 +18,8 @@
 #include "cue_bin.h"
 #include "ps1_bios.h"
 #include "ps1_gpu.h"
+#include "ps1_cdrom.h"
+#include "ps1_pad.h"
 #include "ps1_bus.h"
 #include "ps1_cpu.h"
 
@@ -43,10 +45,14 @@ extern unsigned int size_mx4sio_bd_irx;
 
 static char padBuf[256] __attribute__((aligned(64)));
 static Ps1DiscImage games[MAX_GAMES];
+static char game_cue_paths[MAX_GAMES][512];
 static Ps1BiosInfo bios_info;
 static Ps1Cpu ps1_cpu;
 static uint16_t emu_fb[256 * 512] __attribute__((aligned(64)));
 static GSTEXTURE emu_tex;
+
+static const uint32_t speed_steps[3] = { 180000U, 360000U, 560000U };
+static const char *speed_labels[3]   = { "1X", "2X", "MAX" };
 
 static int game_count = 0;
 static int selected = 0;
@@ -55,7 +61,8 @@ static int view_mode = VIEW_BROWSER;
 static int mass_mounted = 0;
 static int ignored_cues = 0;
 static int emu_show_hud = 1;
-static int emu_turbo = 0;
+static int emu_speed_idx = 0;
+static int emu_game_mode = 0;
 static uint32_t emu_vblanks = 0;
 static char active_source[64] = "NENHUMA";
 static char mx4_status[48] = "PENDENTE";
@@ -78,6 +85,20 @@ static void draw_rect(GSGLOBAL *gsGlobal, float x1, float y1, float x2, float y2
 static void clear_screen(GSGLOBAL *gsGlobal, u64 color) {
     gsKit_set_test(gsGlobal, GS_ZTEST_OFF);
     draw_rect(gsGlobal, 0.0f, 0.0f, (float)gsGlobal->Width, (float)gsGlobal->Height, 0, color);
+}
+
+static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const char *msg) {
+    u64 BgColor = GS_SETREG_RGBAQ(0x0D, 0x11, 0x17, 0x80, 0x00);
+    u64 White   = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
+
+    for (int i = 0; i < frames; i++) {
+        clear_screen(gsGlobal, BgColor);
+        if (gsFontM && msg) {
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 150.0f, 210.0f, 2, 0.50f, White, msg);
+        }
+        gsKit_queue_exec(gsGlobal);
+        gsKit_sync_flip(gsGlobal);
+    }
 }
 
 static void load_mx4sio_irx_modules(void) {
@@ -239,6 +260,9 @@ static void scan_directory(const char *base_path, int allow_subdirs) {
             int err = ps1_parse_cue(full_path, &games[game_count]);
             if (err == 0) {
                 ps1_inspect_disc(&games[game_count]);
+                snprintf(game_cue_paths[game_count],
+                         sizeof(game_cue_paths[game_count]),
+                         "%s", full_path);
                 game_count++;
             } else {
                 ignored_cues++;
@@ -266,6 +290,7 @@ static void rescan_all_sources(void) {
     scroll_offset = 0;
     ignored_cues = 0;
     last_cue_error[0] = '\0';
+    memset(game_cue_paths, 0, sizeof(game_cue_paths));
     snprintf(active_source, sizeof(active_source), "NENHUMA");
 
     mass_mounted = can_open_dir("mass0:/") || can_open_dir("mass1:/");
@@ -282,6 +307,25 @@ static void rescan_all_sources(void) {
     }
 }
 
+static uint16_t map_ps2_to_ps1_pad(u32 paddata) {
+    uint16_t mask = 0U;
+    if (paddata & PAD_SELECT)   mask |= 0x0001U;
+    if (paddata & PAD_START)    mask |= 0x0008U;
+    if (paddata & PAD_UP)       mask |= 0x0010U;
+    if (paddata & PAD_RIGHT)    mask |= 0x0020U;
+    if (paddata & PAD_DOWN)     mask |= 0x0040U;
+    if (paddata & PAD_LEFT)     mask |= 0x0080U;
+    if (paddata & PAD_L2)       mask |= 0x0100U;
+    if (paddata & PAD_R2)       mask |= 0x0200U;
+    if (paddata & PAD_L1)       mask |= 0x0400U;
+    if (paddata & PAD_R1)       mask |= 0x0800U;
+    if (paddata & PAD_TRIANGLE) mask |= 0x1000U;
+    if (paddata & PAD_CIRCLE)   mask |= 0x2000U;
+    if (paddata & PAD_CROSS)    mask |= 0x4000U;
+    if (paddata & PAD_SQUARE)   mask |= 0x8000U;
+    return mask;
+}
+
 static void start_bios_emu(void) {
     if (!bios_info.loaded || !bios_info.valid) {
         snprintf(notice_msg, sizeof(notice_msg), "BIOS invalida ou ausente!");
@@ -289,27 +333,57 @@ static void start_bios_emu(void) {
         return;
     }
 
+    ps1_cdrom_init();
+    ps1_pad_init();
     ps1_gpu_init();
     ps1_bus_init(ps1_bios_get_rom());
     ps1_cpu_init(&ps1_cpu);
+
     emu_vblanks = 0;
     emu_show_hud = 1;
-    emu_turbo = 0;
+    emu_speed_idx = 0;
+    emu_game_mode = 0;
     view_mode = VIEW_EMU;
 }
 
-static void wait_frames(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int frames, const char *msg) {
-    u64 BgColor = GS_SETREG_RGBAQ(0x0D, 0x11, 0x17, 0x80, 0x00);
-    u64 White   = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
-
-    for (int i = 0; i < frames; i++) {
-        clear_screen(gsGlobal, BgColor);
-        if (gsFontM && msg) {
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 170.0f, 210.0f, 2, 0.52f, White, msg);
-        }
-        gsKit_queue_exec(gsGlobal);
-        gsKit_sync_flip(gsGlobal);
+static void start_game_emu(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, int idx) {
+    if (!bios_info.loaded || !bios_info.valid) {
+        snprintf(notice_msg, sizeof(notice_msg), "BIOS invalida ou ausente!");
+        notice_frames = 120;
+        return;
     }
+    if (idx < 0 || idx >= game_count) {
+        start_bios_emu();
+        return;
+    }
+    if (!games[idx].exe_valid) {
+        snprintf(notice_msg, sizeof(notice_msg), "PS-X EXE invalido neste disco!");
+        notice_frames = 120;
+        return;
+    }
+
+    wait_frames(gsGlobal, gsFontM, 2, "Abrindo CUE/BIN no MX4SIO...");
+
+    ps1_cdrom_init();
+    int cd_err = ps1_cdrom_open_cue(game_cue_paths[idx]);
+    if (cd_err != 0) {
+        ps1_cdrom_close();
+        snprintf(notice_msg, sizeof(notice_msg), "Erro ao abrir CUE/BIN (%d)", cd_err);
+        notice_frames = 150;
+        return;
+    }
+
+    ps1_pad_init();
+    ps1_gpu_init();
+    ps1_bus_init(ps1_bios_get_rom());
+    ps1_cpu_init(&ps1_cpu);
+    ps1_cpu_arm_fastboot(&ps1_cpu, games[idx].exe_file_lba);
+
+    emu_vblanks = 0;
+    emu_show_hud = 1;
+    emu_speed_idx = 0;
+    emu_game_mode = 1;
+    view_mode = VIEW_EMU;
 }
 
 static void draw_inspector(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1DiscImage *g) {
@@ -322,7 +396,7 @@ static void draw_inspector(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1DiscIm
 
     char buf[160];
 
-    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 384.0f, 1, CardColor);
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 380.0f, 1, CardColor);
     draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 108.0f, 2, HeaderBg);
 
     if (!gsFontM) return;
@@ -381,13 +455,13 @@ static void draw_inspector(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1DiscIm
 
     if (g->exe_valid) {
         draw_rect(gsGlobal, 38.0f, 312.0f, 602.0f, 346.0f, 2, OkColor);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 321.0f, 3, 0.42f, White, "STATUS: PS-X EXE VALIDO | [START] TESTAR BIOS");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 321.0f, 3, 0.42f, White, "STATUS: PRONTO | [START]/[X] INICIAR JOGO");
     } else {
         draw_rect(gsGlobal, 38.0f, 312.0f, 602.0f, 346.0f, 2, WarnColor);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 321.0f, 3, 0.42f, White, "STATUS: CABECALHO PS-X EXE NAO ENCONTRADO");
     }
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 358.0f, 3, 0.39f, Gray, "[O] Voltar | [QUAD] BIOS | [START] Boot BIOS");
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 356.0f, 3, 0.38f, Gray, "[O] Voltar | [QUAD] BIOS | [START] Jogar (Fast Boot)");
 }
 
 static void draw_bios_view(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1BiosInfo *b) {
@@ -400,7 +474,7 @@ static void draw_bios_view(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1BiosIn
 
     char buf[160];
 
-    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 384.0f, 1, CardColor);
+    draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 380.0f, 1, CardColor);
     draw_rect(gsGlobal, 24.0f, 74.0f, 616.0f, 108.0f, 2, HeaderBg);
 
     if (!gsFontM) return;
@@ -435,19 +509,19 @@ static void draw_bios_view(GSGLOBAL *gsGlobal, GSFONTM *gsFontM, const Ps1BiosIn
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 252.0f, 3, 0.42f, Gray, buf);
 
         draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, OkColor);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.42f, White, "STATUS: BIOS PRONTA | [START] RODAR NO R3000A");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.38f, Gray, "Fase 4 Marco 1: CPU + BUS + GPU VRAM (sem som/CD ainda).");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.41f, White, "STATUS: BIOS PRONTA | [START] RODAR BIOS PURA");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 334.0f, 3, 0.37f, Gray, "Fase 5: Fast Boot + CD + Pad (sem GTE/MDEC/som).");
     } else if (b->found) {
         draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, WarnColor);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.41f, White, "STATUS: BIOS INVALIDA (ESPERADO 512 KB)");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.38f, Gray, "Use uma BIOS PS1 de 512 KB (ex.: SCPH1001.bin).");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 334.0f, 3, 0.38f, Gray, "Use uma BIOS PS1 de 512 KB (ex.: SCPH1001.bin).");
     } else {
         draw_rect(gsGlobal, 38.0f, 290.0f, 602.0f, 326.0f, 2, WarnColor);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, 52.0f, 299.0f, 3, 0.41f, White, "STATUS: BIOS NAO ENCONTRADA");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 336.0f, 3, 0.38f, Gray, "Copie para mass0:/PS1/BIOS/SCPH1001.bin");
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 334.0f, 3, 0.38f, Gray, "Copie para mass0:/PS1/BIOS/SCPH1001.bin");
     }
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 358.0f, 3, 0.39f, Gray, "[O] Voltar | [SELECT] Scan | [START] Boot BIOS");
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, 38.0f, 356.0f, 3, 0.38f, Gray, "[O] Voltar | [SELECT] Scan | [START] Boot BIOS");
 }
 
 static void render_emu_frame(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
@@ -457,8 +531,7 @@ static void render_emu_frame(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
     u64 Gray   = GS_SETREG_RGBAQ(0x9E, 0xA7, 0xB3, 0x80, 0x00);
     u64 TexCol = GS_SETREG_RGBAQ(0x80, 0x80, 0x80, 0x80, 0x00);
 
-    uint32_t steps = emu_turbo ? 120000U : 60000U;
-    ps1_cpu_step_batch(&ps1_cpu, steps);
+    ps1_cpu_step_batch(&ps1_cpu, speed_steps[emu_speed_idx]);
 
     ps1_gpu_vblank();
     ps1_bus_raise_irq(0U);
@@ -483,32 +556,52 @@ static void render_emu_frame(GSGLOBAL *gsGlobal, GSFONTM *gsFontM) {
     gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
 
     if (emu_show_hud && gsFontM) {
-        char buf[128];
-        draw_rect(gsGlobal, 12.0f, 12.0f, 628.0f, 76.0f, 2, HudBg);
-        snprintf(buf, sizeof(buf), "PC:%08X  INSN:%uK  VBL:%u  POST:%02X  %s",
+        char buf[160];
+        char fb_str[12];
+        if (!emu_game_mode) {
+            snprintf(fb_str, sizeof(fb_str), "OFF");
+        } else if (ps1_cpu.fastboot_status == 1) {
+            snprintf(fb_str, sizeof(fb_str), "WAIT");
+        } else if (ps1_cpu.fastboot_status == 2) {
+            snprintf(fb_str, sizeof(fb_str), "OK");
+        } else {
+            snprintf(fb_str, sizeof(fb_str), "E%d", ps1_cpu.fastboot_status);
+        }
+
+        draw_rect(gsGlobal, 16.0f, 18.0f, 624.0f, 82.0f, 2, HudBg);
+        snprintf(buf, sizeof(buf), "PC:%08X INSN:%uK VBL:%u FB:%s %s",
                  (unsigned int)ps1_cpu.pc,
                  (unsigned int)(ps1_cpu.insn_count / 1000ULL),
                  (unsigned int)emu_vblanks,
-                 (unsigned int)ps1_bus_get_post(),
-                 emu_turbo ? "TURBO" : "1X");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 22.0f, 18.0f, 3, 0.36f, White, buf);
+                 fb_str,
+                 speed_labels[emu_speed_idx]);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 24.0f, 3, 0.35f, White, buf);
 
-        snprintf(buf, sizeof(buf), "GP0:%u GP1:%u DMA:%u EXC:%u UNK:%u DISP:%s",
+        snprintf(buf, sizeof(buf), "GP0:%u DMA:%u CD:%u/%02X/%u EXC:%u UNK:%u D:%s",
                  (unsigned int)ps1_gpu_get_gp0_count(),
-                 (unsigned int)ps1_gpu_get_gp1_count(),
                  (unsigned int)ps1_bus_get_dma_count(),
+                 (unsigned int)ps1_cdrom_get_cmd_count(),
+                 (unsigned int)ps1_cdrom_get_last_cmd(),
+                 (unsigned int)ps1_cdrom_get_read_count(),
                  (unsigned int)ps1_cpu.exception_count,
                  (unsigned int)ps1_cpu.unknown_count,
                  ps1_gpu_is_display_disabled() ? "OFF" : "ON");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 22.0f, 36.0f, 3, 0.35f, Gray, buf);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 42.0f, 3, 0.33f, Gray, buf);
 
         const char *tty = ps1_bus_get_tty();
-        snprintf(buf, sizeof(buf), "TTY: %.52s", (tty && tty[0]) ? tty : "(vazio)");
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 22.0f, 54.0f, 3, 0.34f, White, buf);
+        if (ps1_cpu.unknown_count > 0U) {
+            snprintf(buf, sizeof(buf), "UNK:%08X TTY:%.34s",
+                     (unsigned int)ps1_cpu.last_unknown_op,
+                     (tty && tty[0]) ? tty : "(vazio)");
+        } else {
+            snprintf(buf, sizeof(buf), "TTY:%.50s",
+                     (tty && tty[0]) ? tty : "(vazio)");
+        }
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 60.0f, 3, 0.33f, White, buf);
 
-        draw_rect(gsGlobal, 12.0f, 404.0f, 628.0f, 430.0f, 2, HudBg);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 22.0f, 409.0f, 3, 0.35f, Gray,
-                                 "[SEL] HUD  [R1] Turbo  [TRIANGULO] Sair p/ Menu");
+        draw_rect(gsGlobal, 16.0f, 386.0f, 624.0f, 412.0f, 2, HudBg);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 391.0f, 3, 0.34f, Gray,
+                                 "[SEL+L1]HUD  [SEL+R1]Vel  [L3+R3]Menu");
     }
 }
 
@@ -550,14 +643,33 @@ int main(int argc, char *argv[]) {
         int pad_state = padGetState(0, 0);
         if (pad_state == PAD_STATE_STABLE || pad_state == PAD_STATE_FINDCTP1) {
             if (padRead(0, 0, &buttons) != 0) {
-                u32 paddata = 0xFFFF ^ buttons.btns;
+                u32 paddata = 0xFFFFU ^ (u32)buttons.btns;
                 u32 new_pad = paddata & ~old_pad;
                 old_pad = paddata;
 
                 if (view_mode == VIEW_EMU) {
-                    if (new_pad & PAD_SELECT) emu_show_hud ^= 1;
-                    if (new_pad & PAD_R1) emu_turbo ^= 1;
-                    if (new_pad & PAD_TRIANGLE) view_mode = VIEW_BROWSER;
+                    int exit_l3r3 = ((paddata & (PAD_L3 | PAD_R3)) == (PAD_L3 | PAD_R3)) &&
+                                    ((new_pad & (PAD_L3 | PAD_R3)) != 0U);
+                    int exit_alt  = ((paddata & (PAD_L2 | PAD_R2 | PAD_SELECT)) == (PAD_L2 | PAD_R2 | PAD_SELECT)) &&
+                                    ((new_pad & (PAD_L2 | PAD_R2 | PAD_SELECT)) != 0U);
+                    int hotkey_hit = 0;
+
+                    if (exit_l3r3 || exit_alt) {
+                        ps1_cdrom_close();
+                        ps1_pad_set_buttons(0U);
+                        view_mode = VIEW_BROWSER;
+                        continue;
+                    }
+                    if ((paddata & PAD_SELECT) && (new_pad & PAD_L1)) {
+                        emu_show_hud ^= 1;
+                        hotkey_hit = 1;
+                    }
+                    if ((paddata & PAD_SELECT) && (new_pad & PAD_R1)) {
+                        emu_speed_idx = (emu_speed_idx + 1) % 3;
+                        hotkey_hit = 1;
+                    }
+
+                    ps1_pad_set_buttons(hotkey_hit ? 0U : map_ps2_to_ps1_pad(paddata));
                 } else if (view_mode == VIEW_BROWSER) {
                     if (game_count > 0) {
                         if (new_pad & PAD_DOWN) selected = (selected + 1) % game_count;
@@ -572,7 +684,10 @@ int main(int argc, char *argv[]) {
                     }
 
                     if (new_pad & PAD_SQUARE) view_mode = VIEW_BIOS;
-                    if (new_pad & PAD_START) start_bios_emu();
+                    if (new_pad & PAD_START) {
+                        if (game_count > 0) start_game_emu(gsGlobal, gsFontM, selected);
+                        else start_bios_emu();
+                    }
 
                     if ((new_pad & PAD_TRIANGLE) || (new_pad & PAD_SELECT)) {
                         wait_frames(gsGlobal, gsFontM, 15, "Reescaneando MX4SIO...");
@@ -580,8 +695,11 @@ int main(int argc, char *argv[]) {
                     }
                 } else if (view_mode == VIEW_INSPECTOR) {
                     if (new_pad & PAD_SQUARE) view_mode = VIEW_BIOS;
-                    else if (new_pad & PAD_START) start_bios_emu();
-                    else if ((new_pad & PAD_CIRCLE) || (new_pad & PAD_TRIANGLE)) view_mode = VIEW_BROWSER;
+                    else if ((new_pad & PAD_START) || (new_pad & PAD_CROSS)) {
+                        start_game_emu(gsGlobal, gsFontM, selected);
+                    } else if ((new_pad & PAD_CIRCLE) || (new_pad & PAD_TRIANGLE)) {
+                        view_mode = VIEW_BROWSER;
+                    }
                 } else if (view_mode == VIEW_BIOS) {
                     if (new_pad & PAD_SELECT) {
                         wait_frames(gsGlobal, gsFontM, 15, "Reescaneando BIOS...");
@@ -668,10 +786,10 @@ int main(int argc, char *argv[]) {
 
             snprintf(line_buf, sizeof(line_buf), "Fonte: %s | Jogos:%d | SD:%s | BIOS:%s",
                      active_source, game_count, mass_mounted ? "OK" : "NAO", bios_short);
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 392.0f, 2, 0.37f, Gray, line_buf);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 388.0f, 2, 0.37f, Gray, line_buf);
 
-            snprintf(line_buf, sizeof(line_buf), "MX4:%s | [X] Info [QUAD] BIOS [START] Boot [SEL] Scan", mx4_status);
-            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 412.0f, 2, 0.36f, Gray, line_buf);
+            snprintf(line_buf, sizeof(line_buf), "MX4:%s | [X] Info [QUAD] BIOS [START] Jogar [SEL] Scan", mx4_status);
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, 26.0f, 408.0f, 2, 0.35f, Gray, line_buf);
         }
 
         gsKit_queue_exec(gsGlobal);
