@@ -14,8 +14,9 @@ static uint8_t ps1_scratch[PS1_SCRATCH_SIZE] __attribute__((aligned(64)));
 static const uint8_t *ps1_bios = NULL;
 static uint8_t ps1_io[PS1_IO_SIZE];
 
-static uint32_t i_stat = 0;
-static uint32_t i_mask = 0;
+uint32_t ps1_i_stat = 0;
+uint32_t ps1_i_mask = 0;
+
 static uint32_t dma_dpcr = 0x07654321U;
 static uint32_t dma_dicr = 0;
 static uint32_t dma_madr[7];
@@ -70,7 +71,7 @@ static void dma_update_master_irq(void) {
 
     if (cond) {
         if (!(dma_dicr & (1U << 31))) {
-            i_stat |= (1U << 3);
+            ps1_i_stat |= (1U << 3);
         }
         dma_dicr |= (1U << 31);
     } else {
@@ -101,7 +102,7 @@ static void dma_execute(int ch) {
 
         for (uint32_t i = 0; i < count; i++) {
             uint32_t next = (i == count - 1U) ? 0x00FFFFFFU : ((addr - 4U) & 0x001FFFFCU);
-            *(uint32_t *)(ps1_ram + addr) = next;
+            write_le32(ps1_ram + addr, next);
             addr = (addr - 4U) & 0x1FFFFCU;
         }
         dma_finish(ch);
@@ -113,11 +114,11 @@ static void dma_execute(int ch) {
             uint32_t addr = dma_madr[2] & 0x1FFFFCU;
             uint32_t guard = 0;
             while (guard++ < 65536U) {
-                uint32_t header = *(const uint32_t *)(ps1_ram + addr);
+                uint32_t header = read_le32(ps1_ram + addr);
                 uint32_t words = header >> 24;
                 uint32_t next = header & 0x00FFFFFFU;
                 for (uint32_t i = 1; i <= words; i++) {
-                    uint32_t w = *(const uint32_t *)(ps1_ram + ((addr + i * 4U) & 0x1FFFFCU));
+                    uint32_t w = read_le32(ps1_ram + ((addr + i * 4U) & 0x1FFFFCU));
                     ps1_gpu_write_gp0(w);
                 }
                 if (next & 0x00800000U) break;
@@ -132,9 +133,9 @@ static void dma_execute(int ch) {
 
             for (uint32_t i = 0; i < words; i++) {
                 if (from_ram) {
-                    ps1_gpu_write_gp0(*(const uint32_t *)(ps1_ram + addr));
+                    ps1_gpu_write_gp0(read_le32(ps1_ram + addr));
                 } else {
-                    *(uint32_t *)(ps1_ram + addr) = ps1_gpu_read_gpuread();
+                    write_le32(ps1_ram + addr, ps1_gpu_read_gpuread());
                 }
                 addr = (addr + (uint32_t)step) & 0x1FFFFCU;
             }
@@ -152,7 +153,7 @@ static void dma_execute(int ch) {
         uint32_t addr = dma_madr[3] & 0x1FFFFCU;
 
         for (uint32_t i = 0; i < words; i++) {
-            *(uint32_t *)(ps1_ram + addr) = ps1_cdrom_read_data_word();
+            write_le32(ps1_ram + addr, ps1_cdrom_read_data_word());
             addr = (addr + (uint32_t)step) & 0x1FFFFCU;
         }
         dma_madr[3] = addr;
@@ -168,7 +169,7 @@ static void dma_execute(int ch) {
         uint32_t addr = dma_madr[1] & 0x1FFFFCU;
 
         for (uint32_t i = 0; i < words; i++) {
-            *(uint32_t *)(ps1_ram + addr) = 0U;
+            write_le32(ps1_ram + addr, 0U);
             addr = (addr + (uint32_t)step) & 0x1FFFFCU;
         }
         dma_madr[1] = addr;
@@ -192,8 +193,8 @@ void ps1_bus_init(const uint8_t *bios_512k) {
     memset(tty_buf, 0, sizeof(tty_buf));
 
     ps1_bios = bios_512k;
-    i_stat = 0;
-    i_mask = 0;
+    ps1_i_stat = 0;
+    ps1_i_mask = 0;
     dma_dpcr = 0x07654321U;
     dma_dicr = 0;
     dma_count = 0;
@@ -217,8 +218,11 @@ const uint8_t *ps1_bus_get_bios(void) {
 
 void ps1_bus_tick(uint32_t cycles) {
     hblank_accum += cycles;
-    uint32_t hblanks = hblank_accum / 2130U;
-    hblank_accum %= 2130U;
+    uint32_t hblanks = 0U;
+    while (hblank_accum >= 2130U) {
+        hblank_accum -= 2130U;
+        hblanks++;
+    }
 
     tmr2_accum += cycles;
     uint32_t sys8 = tmr2_accum >> 3;
@@ -243,17 +247,18 @@ void ps1_bus_tick(uint32_t cycles) {
         if (tgt > 0U && prev < tgt && tmr_val[t] >= tgt) {
             tmr_mode[t] |= (1U << 11);
             if (tmr_mode[t] & (1U << 4)) {
-                i_stat |= (1U << (4 + t));
+                ps1_i_stat |= (1U << (4 + t));
             }
             if (tmr_mode[t] & 0x08U) {
-                tmr_val[t] %= tgt;
+                uint32_t rem = tmr_val[t] - tgt;
+                tmr_val[t] = (rem < tgt) ? rem : (tmr_val[t] % tgt);
             }
         }
         if (tmr_val[t] > 0xFFFFU) {
             tmr_mode[t] |= (1U << 12);
             tmr_val[t] &= 0xFFFFU;
             if (tmr_mode[t] & (1U << 5)) {
-                i_stat |= (1U << (4 + t));
+                ps1_i_stat |= (1U << (4 + t));
             }
         }
     }
@@ -263,21 +268,23 @@ void ps1_bus_tick(uint32_t cycles) {
 }
 
 void ps1_bus_raise_irq(uint32_t bit) {
-    i_stat |= (1U << (bit & 10U));
+    if (bit <= 10U) {
+        ps1_i_stat |= (1U << bit);
+    }
 }
 
 uint32_t ps1_bus_read32(uint32_t addr) {
     uint32_t pa = mask_addr(addr);
 
     if (pa < 0x00800000U) {
-        return *(const uint32_t *)(ps1_ram + (pa & (PS1_RAM_SIZE - 4U)));
+        return read_le32(ps1_ram + (pa & (PS1_RAM_SIZE - 4U)));
     }
     if (pa >= 0x1FC00000U && pa < 0x1FC80000U) {
         if (!ps1_bios) return 0;
         return read_le32(ps1_bios + ((pa - 0x1FC00000U) & (PS1_BIOS_ROM_SIZE - 4U)));
     }
     if (pa >= 0x1F800000U && pa < 0x1F800400U) {
-        return *(const uint32_t *)(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 4U)));
+        return read_le32(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 4U)));
     }
     if (pa >= 0x1F000000U && pa < 0x1F800000U) {
         return 0xFFFFFFFFU;
@@ -289,8 +296,8 @@ uint32_t ps1_bus_read32(uint32_t addr) {
         if (pa >= 0x1F801040U && pa < 0x1F801050U) return ps1_pad_read32(pa);
         if (pa == 0x1F801054U) return 0x0005U;
         if (pa == 0x1F801060U) return ram_size_reg;
-        if (pa == 0x1F801070U) return i_stat;
-        if (pa == 0x1F801074U) return i_mask;
+        if (pa == 0x1F801070U) return ps1_i_stat;
+        if (pa == 0x1F801074U) return ps1_i_mask;
         if (pa == 0x1F8010F0U) return dma_dpcr;
         if (pa == 0x1F8010F4U) return dma_dicr;
         if (pa >= 0x1F801080U && pa < 0x1F8010F0U) {
@@ -335,14 +342,14 @@ uint16_t ps1_bus_read16(uint32_t addr) {
     uint32_t pa = mask_addr(addr);
 
     if (pa < 0x00800000U) {
-        return *(const uint16_t *)(ps1_ram + (pa & (PS1_RAM_SIZE - 2U)));
+        return read_le16(ps1_ram + (pa & (PS1_RAM_SIZE - 2U)));
     }
     if (pa >= 0x1FC00000U && pa < 0x1FC80000U) {
         if (!ps1_bios) return 0;
         return read_le16(ps1_bios + ((pa - 0x1FC00000U) & (PS1_BIOS_ROM_SIZE - 2U)));
     }
     if (pa >= 0x1F800000U && pa < 0x1F800400U) {
-        return *(const uint16_t *)(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 2U)));
+        return read_le16(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 2U)));
     }
     if (pa >= 0x1F000000U && pa < 0x1F800000U) {
         return 0xFFFFU;
@@ -350,8 +357,8 @@ uint16_t ps1_bus_read16(uint32_t addr) {
     if (pa >= 0x1F801000U && pa < 0x1F804000U) {
         if (pa >= 0x1F801040U && pa < 0x1F801050U) return ps1_pad_read16(pa);
         if (pa == 0x1F801054U) return 0x0005U;
-        if (pa == 0x1F801070U) return (uint16_t)(i_stat & 0xFFFFU);
-        if (pa == 0x1F801074U) return (uint16_t)(i_mask & 0xFFFFU);
+        if (pa == 0x1F801070U) return (uint16_t)(ps1_i_stat & 0xFFFFU);
+        if (pa == 0x1F801074U) return (uint16_t)(ps1_i_mask & 0xFFFFU);
         if (pa == 0x1F801802U) {
             uint16_t b0 = ps1_cdrom_read8(pa);
             uint16_t b1 = ps1_cdrom_read8(pa);
@@ -399,11 +406,11 @@ void ps1_bus_write32(uint32_t addr, uint32_t val) {
     uint32_t pa = mask_addr(addr);
 
     if (pa < 0x00800000U) {
-        *(uint32_t *)(ps1_ram + (pa & (PS1_RAM_SIZE - 4U))) = val;
+        write_le32(ps1_ram + (pa & (PS1_RAM_SIZE - 4U)), val);
         return;
     }
     if (pa >= 0x1F800000U && pa < 0x1F800400U) {
-        *(uint32_t *)(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 4U))) = val;
+        write_le32(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 4U)), val);
         return;
     }
     if (pa == 0xFFFE0130U) {
@@ -413,8 +420,8 @@ void ps1_bus_write32(uint32_t addr, uint32_t val) {
     if (pa >= 0x1F801000U && pa < 0x1F804000U) {
         if (pa >= 0x1F801040U && pa < 0x1F801050U) { ps1_pad_write32(pa, val); return; }
         if (pa == 0x1F801060U) { ram_size_reg = val; return; }
-        if (pa == 0x1F801070U) { i_stat &= (val & 0x7FFU); return; }
-        if (pa == 0x1F801074U) { i_mask = val & 0x7FFU; return; }
+        if (pa == 0x1F801070U) { ps1_i_stat &= (val & 0x7FFU); return; }
+        if (pa == 0x1F801074U) { ps1_i_mask = val & 0x7FFU; return; }
         if (pa == 0x1F8010F0U) { dma_dpcr = val; return; }
         if (pa == 0x1F8010F4U) {
             dma_dicr = (dma_dicr & 0x7F000000U) | (val & 0x00FFFFFFU);
@@ -466,17 +473,17 @@ void ps1_bus_write16(uint32_t addr, uint16_t val) {
     uint32_t pa = mask_addr(addr);
 
     if (pa < 0x00800000U) {
-        *(uint16_t *)(ps1_ram + (pa & (PS1_RAM_SIZE - 2U))) = val;
+        write_le16(ps1_ram + (pa & (PS1_RAM_SIZE - 2U)), val);
         return;
     }
     if (pa >= 0x1F800000U && pa < 0x1F800400U) {
-        *(uint16_t *)(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 2U))) = val;
+        write_le16(ps1_scratch + (pa & (PS1_SCRATCH_SIZE - 2U)), val);
         return;
     }
     if (pa >= 0x1F801000U && pa < 0x1F804000U) {
         if (pa >= 0x1F801040U && pa < 0x1F801050U) { ps1_pad_write16(pa, val); return; }
-        if (pa == 0x1F801070U) { i_stat &= (uint32_t)(val & 0x7FFU); return; }
-        if (pa == 0x1F801074U) { i_mask = (uint32_t)(val & 0x7FFU); return; }
+        if (pa == 0x1F801070U) { ps1_i_stat &= (uint32_t)(val & 0x7FFU); return; }
+        if (pa == 0x1F801074U) { ps1_i_mask = (uint32_t)(val & 0x7FFU); return; }
         if (pa >= 0x1F801800U && pa < 0x1F801804U) {
             ps1_cdrom_write8(pa, (uint8_t)(val & 0xFFU));
             return;
@@ -516,8 +523,6 @@ void ps1_bus_write8(uint32_t addr, uint8_t val) {
     }
 }
 
-uint32_t ps1_bus_get_istat(void)     { return i_stat; }
-uint32_t ps1_bus_get_imask(void)     { return i_mask; }
 uint8_t  ps1_bus_get_post(void)      { return post_code; }
 uint32_t ps1_bus_get_dma_count(void) { return dma_count; }
 
